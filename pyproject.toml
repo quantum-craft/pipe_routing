@@ -1,0 +1,17 @@
+[build-system]
+requires = ["scikit-build-core>=0.8", "pybind11>=2.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "pipe-routing"
+version = "0.2.0"
+description = "Bend-aware 3D pipe routing: C++ core (A* with direction state, Steiner trees, negotiated congestion) with a Python reference"
+requires-python = ">=3.10"
+dependencies = ["numpy", "matplotlib"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.scikit-build]
+wheel.packages = ["pipe_routing"]
+cmake.build-type = "Release"
