@@ -5,7 +5,9 @@ to many outlets. They avoid structure and existing equipment, keep clearance, us
 collide with each other.
 
 The core is written in **C++17**: bend-aware A\*, Steiner trees with rip-up improvement, PathFinder-style
-negotiated congestion, and a design-rule checker. It has Python bindings (pybind11). A pure-Python
+negotiated congestion, and a design-rule checker. It has Python bindings (pybind11). An optional
+**PyTorch** module computes obstacle-aware distance fields for all outlets in one batched GPU pass and hands
+them to the C++ search as its heuristic. A pure-Python
 implementation of the same single-connection search is kept as a reference, and the tests check the C++ core
 against it.
 
@@ -41,6 +43,20 @@ against it.
 - Once there is no overlap, a cleanup pass reroutes each network with the others fixed and no history, and
   keeps the result only if it is cheaper. This removes detours left over from the history cost.
 - The baseline it is compared with is sequential routing, where each finished network becomes an obstacle.
+
+**Heuristic from distance fields (CPU BFS or GPU).**
+- A\* is sequential, but its heuristic can be computed in parallel. For each outlet, the exact number of
+  steps from every cell through free space is a much tighter lower bound than Manhattan distance when walls
+  force detours, and it marks cells that cannot reach the outlet at all, which the search then skips.
+- Elbows are bounded separately and added on top, so the search stays optimal; the tests check that costs
+  are identical with and without the field.
+- Two ways to compute it, with identical output (tested):
+  - `_core.distance_field`: plain BFS in C++, O(cells).
+  - `pipe_routing.gpu.distance_fields`: a batched wavefront in PyTorch, `d = min(d, neighbour d + 1)` over a
+    `[outlets, x, y, z]` tensor. It is fully data-parallel but does O(cells × longest distance) work, so
+    whether it beats the CPU BFS depends on the GPU; a frontier-based GPU BFS would do O(cells) work.
+- A field is computed once per outlet and reused by every search to that outlet: building the tree, the
+  improvement passes, and every negotiation iteration.
 
 **Clearance and rules.**
 - Each network has a clearance radius. Physical obstacles are grown by it. The pipe's *footprint* is its
@@ -103,6 +119,20 @@ negotiated, with tree improvement. All runs have 0 violations.
 | 0.125 m | 1,536,000 | 20,579 | 0.12 s |
 | 0.0625 m | 12,288,000 | 75,214 | 0.67 s |
 
+Distance-field heuristic, single connection through serpentine bays (walls with one opening each, alternating
+sides). The torch timings below are on CPU; GPU numbers are still to be measured.
+
+| grid cells | Manhattan: states, time | field: states, time | field by C++ BFS | field by torch (CPU) |
+| --- | --- | --- | --- | --- |
+| 24,000 | 94,845, 0.020 s | 51,364, 0.011 s | < 0.001 s | 0.037 s |
+| 192,000 | 845,427, 0.198 s | 254,875, 0.072 s | 0.004 s | 0.30 s |
+| 1,536,000 | 7,117,375, 2.18 s | 1,014,913, 0.39 s | 0.037 s | 4.7 s |
+
+- At 1.5M cells the field cuts expanded states 7× and the search time 5.6×.
+- Including the C++ BFS, the whole connection is 2.18 s → 0.43 s.
+- On the demo fab scene the gain is small (20,579 → 14,795 states at 1.5M cells), because walls there rarely
+  force detours and Manhattan distance is already close.
+
 **Performance decisions**
 
 - **The first version spent most of its time on whole-grid passes, not search.** At 12.3M cells it took
@@ -124,9 +154,10 @@ negotiated, with tree improvement. All runs have 0 violations.
 ```bash
 pip install .            # builds the C++ extension with CMake (scikit-build-core + pybind11)
 pip install pytest
-python -m pytest -q      # 54 tests: C++ vs Python on 360 random searches, layouts, rules, order
+pip install torch        # optional: GPU distance fields (CUDA or Apple MPS if available, else CPU)
+python -m pytest -q      # 71 tests: C++ vs Python on 360 random searches, fields keep optimality, layouts, rules
 python demo.py           # table + demo.png
-python bench.py          # Python vs C++, and scaling
+python bench.py          # Python vs C++, scaling, and the distance-field heuristic
 
 # C++ only
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -145,6 +176,7 @@ cpp/tests/test_router.cpp             C++ tests (no framework)
 cpp/bench/bench.cpp                   C++ scaling benchmark
 pipe_routing/router.py                pure-Python reference (single connection, greedy tree, sequential)
 pipe_routing/scene.py                 the demo scene at any resolution
+pipe_routing/gpu.py                   batched distance fields in PyTorch (CUDA / MPS / CPU)
 ```
 
 ## Limits (what a production router would add)

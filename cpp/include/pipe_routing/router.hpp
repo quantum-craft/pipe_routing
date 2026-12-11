@@ -78,9 +78,12 @@ public:
     // starts:  cells the route may leave from, in any direction (a branch off the tree).
     // start_costs: cost already paid by leaving from each start (the fitting it adds); empty = all 0.
     // forbid:  extra cells that cannot be entered for this search only.
+    // dist_to_goal: optional per-cell lower bound on the number of steps to the goal (for example an
+    //          obstacle-aware BFS distance field computed on the GPU); +inf marks cells that cannot reach it.
+    //          It replaces Manhattan distance in the heuristic, so the search stays optimal.
     std::optional<Route> search(const uint8_t* blocked, const Congestion* cong, const std::vector<int>& starts,
                                 int goal, const Costs& costs, const std::vector<int>& forbid = {},
-                                const std::vector<float>& start_costs = {});
+                                const std::vector<float>& start_costs = {}, const float* dist_to_goal = nullptr);
 
     const SearchStats& stats() const { return stats_; }
     const Dims& dims() const { return dims_; }
@@ -126,6 +129,9 @@ public:
                 int max_passes = 5);
 
     float cost(const Congestion* cong, const Costs& costs) const;  // what the tree costs under this field
+    // Optional distance fields, one per outlet in outlet order (see AStar::search, dist_to_goal).
+    void set_fields(std::vector<const float*> fields) { fields_ = std::move(fields); }
+
     int length() const;
     int elbows() const;
     int tees() const;    // branch fittings (a cross counts as two)
@@ -150,6 +156,7 @@ private:
     std::vector<TreeNode> nodes_;               // dense storage
     std::unordered_map<int, int32_t> slot_;     // cell -> index in nodes_ (trees are tiny next to the grid)
     std::unordered_map<int, int32_t> children_; // cell -> number of children
+    std::vector<const float*> fields_;
     bool in_tree(int cell) const { return slot_.count(cell) != 0; }
     int child_count(int cell) const;
 };
@@ -172,6 +179,9 @@ struct SolveParams {
     float hist_fac = 1.0f;        // added to a cell's history cost each iteration it is overused
     bool cleanup = true;          // negotiated only: once feasible, reroute each network with the others fixed
                                   // and no history cost; keep it only if cheaper (removes leftover detours)
+    // Optional distance fields: fields[k][j] is a grid of steps to outlet j of network k, computed on the
+    // network's hard-blocked grid (see hard_blocked); empty = Manhattan heuristic.
+    std::vector<std::vector<const float*>> fields;
 };
 
 struct NetResult {
@@ -215,6 +225,17 @@ struct Violations {
 };
 Violations check(Dims dims, const std::vector<uint8_t>& obstacles, const std::vector<uint8_t>& keep_out,
                  const std::vector<NetSpec>& nets, const SolveResult& result);
+
+// The hard-blocked grid each network routes on: physical obstacles grown by its radius (except in its
+// own connection zones), keep-out, and the other networks' endpoints grown by both radii.
+std::vector<std::vector<uint8_t>> hard_blocked(Dims dims, const std::vector<uint8_t>& obstacles,
+                                               const std::vector<uint8_t>& keep_out,
+                                               const std::vector<NetSpec>& nets);
+
+// CPU baseline for the GPU distance fields: plain BFS from `goal` through free cells, O(cells).
+// Same output convention as pipe_routing.gpu.distance_fields (+inf = cannot reach; blocked cells get
+// 1 + their best free neighbour).
+void distance_field(Dims dims, const uint8_t* blocked, int goal, float* out);
 
 // Box (Chebyshev) dilation of a byte grid by r cells; separable, O(cells * r).
 std::vector<uint8_t> dilate(Dims dims, const std::vector<uint8_t>& src, int r);

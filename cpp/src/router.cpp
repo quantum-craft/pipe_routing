@@ -146,7 +146,7 @@ void AStar::ensure_capacity(int bends_dim) {
 
 std::optional<Route> AStar::search(const uint8_t* blocked, const Congestion* cong, const std::vector<int>& starts,
                                    int goal, const Costs& costs, const std::vector<int>& forbid,
-                                   const std::vector<float>& start_costs) {
+                                   const std::vector<float>& start_costs, const float* dist_to_goal) {
     ensure_capacity(costs.max_bends < 0 ? 1 : costs.max_bends + 1);
     if (++generation_ == 0) {  // wrapped after 2^32 searches: clear once
         std::memset(stamp_.get(), 0, size_t(capacity_) * sizeof(uint32_t));
@@ -160,8 +160,10 @@ std::optional<Route> AStar::search(const uint8_t* blocked, const Congestion* con
     const bool limited = costs.max_bends >= 0;
     const Vec3 goal_p = dims_.coord(goal);
     const int64_t stride[3] = {int64_t(dims_.ny) * dims_.nz, dims_.nz, 1};
-    auto heuristic = [&](Vec3 p, int d) {
-        return manhattan(p, goal_p) * costs.step + bend_lower_bound(p, d, goal_p) * costs.bend;
+    auto heuristic = [&](Vec3 p, int d, int cell) {
+        // length and elbows are bounded separately, so their sum is still a lower bound
+        const float len = dist_to_goal ? dist_to_goal[cell] : float(manhattan(p, goal_p));
+        return len * costs.step + bend_lower_bound(p, d, goal_p) * costs.bend;
     };
 
     std::vector<HeapEntry> heap;
@@ -174,7 +176,7 @@ std::optional<Route> AStar::search(const uint8_t* blocked, const Congestion* con
         stamp_[s] = gen;
         g_[s] = g0;
         parent_[s] = -1;
-        heap.push_back({g0 + heuristic(dims_.coord(c), kNoDir), g0, s});
+        heap.push_back({g0 + heuristic(dims_.coord(c), kNoDir, c), g0, s});
     }
     std::make_heap(heap.begin(), heap.end(), HeapLess{});
     stats_.pushed += int64_t(heap.size());
@@ -213,6 +215,7 @@ std::optional<Route> AStar::search(const uint8_t* blocked, const Congestion* con
             if (!dims_.inside(q)) continue;
             const int nc = int(c + (nd & 1 ? -1 : 1) * stride[nd / 2]);
             if (nc != goal && (blocked[nc] || forbid_stamp_[nc] == gen || (cong && cong->blocks(nc)))) continue;
+            if (dist_to_goal && std::isinf(dist_to_goal[nc])) continue;  // cannot reach the goal from there
             const bool turn = d != kNoDir && nd != d;
             int nb = b + (turn ? 1 : 0);
             if (limited) {
@@ -228,7 +231,7 @@ std::optional<Route> AStar::search(const uint8_t* blocked, const Congestion* con
                 stamp_[ns] = gen;
                 g_[ns] = ng;
                 parent_[ns] = e.state;
-                heap.push_back({ng + heuristic(q, nd), ng, ns});
+                heap.push_back({ng + heuristic(q, nd, nc), ng, ns});
                 std::push_heap(heap.begin(), heap.end(), HeapLess{});
                 ++stats_.pushed;
             }
@@ -280,7 +283,12 @@ std::optional<Route> SteinerTree::connect(AStar& astar, const uint8_t* blocked, 
     std::vector<int> starts, forbid;
     std::vector<float> start_costs;
     search_inputs(goal, costs, starts, start_costs, forbid);
-    return astar.search(blocked, cong, starts, goal, costs, forbid, start_costs);
+    const float* field = nullptr;
+    if (!fields_.empty()) {
+        const auto it = std::find(outlets_.begin(), outlets_.end(), goal);
+        field = fields_[size_t(it - outlets_.begin())];
+    }
+    return astar.search(blocked, cong, starts, goal, costs, forbid, start_costs, field);
 }
 
 void SteinerTree::add_route(const Route& r) {
@@ -474,21 +482,8 @@ SolveResult solve(Dims dims, const std::vector<uint8_t>& obstacles, const std::v
     }
 
     // hard blocking per network (one pass over the grid per network, once)
-    for (int k = 0; k < n; ++k) {
-        auto& d = nets[k];
-        // connection zone: equipment within `radius` of the network's own endpoints does not demand clearance
-        // (the nozzle is there); every other obstacle is grown by the radius
-        std::vector<uint8_t> masked = obstacles;
-        for (int e : d.endpoints) for_box(dims, dims.coord(e), d.radius, [&](int i) { masked[i] = 0; });
-        std::vector<uint8_t> grown = dilate(dims, masked, d.radius);
-        for (int64_t i = 0; i < N; ++i) grown[i] = grown[i] | obstacles[i] | keep_out[i];
-        for (int m = 0; m < n; ++m) {
-            if (m == k) continue;
-            for (int e : nets[m].endpoints)
-                for_box(dims, dims.coord(e), d.radius + nets[m].radius, [&](int i) { grown[i] = 1; });
-        }
-        d.blocked = std::move(grown);
-    }
+    auto blocked_all = hard_blocked(dims, obstacles, keep_out, specs);
+    for (int k = 0; k < n; ++k) nets[k].blocked = std::move(blocked_all[k]);
 
     AStar astar(dims, std::max(0, params.costs.max_bends));
     std::vector<uint32_t> mark(N, 0);
@@ -501,6 +496,7 @@ SolveResult solve(Dims dims, const std::vector<uint8_t>& obstacles, const std::v
     auto route_one = [&](int k, const uint8_t* blocked, const Congestion* cong) -> bool {
         auto& d = nets[k];
         trees[k].emplace(dims, d.source, d.outlets);
+        if (size_t(k) < params.fields.size() && !params.fields[k].empty()) trees[k]->set_fields(params.fields[k]);
         if (!trees[k]->build(astar, blocked, cong, params.costs)) return false;
         if (params.improve_trees) trees[k]->improve(astar, blocked, cong, params.costs);
         return true;
@@ -604,6 +600,69 @@ SolveResult solve(Dims dims, const std::vector<uint8_t>& obstacles, const std::v
     result.expanded = astar.stats().expanded;
     result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return result;
+}
+
+std::vector<std::vector<uint8_t>> hard_blocked(Dims dims, const std::vector<uint8_t>& obstacles,
+                                               const std::vector<uint8_t>& keep_out,
+                                               const std::vector<NetSpec>& specs) {
+    const int64_t N = dims.cells();
+    const int n = int(specs.size());
+    std::vector<std::vector<int>> endpoints(n);
+    for (int k = 0; k < n; ++k) {
+        endpoints[k].push_back(dims.index(specs[k].source));
+        for (const Vec3& p : specs[k].outlets) endpoints[k].push_back(dims.index(p));
+    }
+    std::vector<std::vector<uint8_t>> out(n);
+    for (int k = 0; k < n; ++k) {
+        const int r = specs[k].radius;
+        // connection zone: equipment within `radius` of the network's own endpoints does not demand clearance
+        // (the nozzle is there); every other obstacle is grown by the radius
+        std::vector<uint8_t> masked = obstacles;
+        for (int e : endpoints[k]) for_box(dims, dims.coord(e), r, [&](int i) { masked[i] = 0; });
+        std::vector<uint8_t> grown = dilate(dims, masked, r);
+        for (int64_t i = 0; i < N; ++i) grown[i] = grown[i] | obstacles[i] | keep_out[i];
+        for (int m = 0; m < n; ++m) {
+            if (m == k) continue;
+            for (int e : endpoints[m])
+                for_box(dims, dims.coord(e), r + specs[m].radius, [&](int i) { grown[i] = 1; });
+        }
+        out[k] = std::move(grown);
+    }
+    return out;
+}
+
+void distance_field(Dims dims, const uint8_t* blocked, int goal, float* out) {
+    const int64_t N = dims.cells();
+    const float inf = std::numeric_limits<float>::infinity();
+    std::fill(out, out + N, inf);
+    std::vector<int> queue;
+    queue.reserve(1 << 16);
+    out[goal] = 0;
+    queue.push_back(goal);
+    auto neighbours = [&](int c, auto&& fn) {
+        const Vec3 p = dims.coord(c);
+        for (int d = 0; d < 6; ++d) {
+            const Vec3 q{p.x + kDX[d], p.y + kDY[d], p.z + kDZ[d]};
+            if (dims.inside(q)) fn(dims.index(q));
+        }
+    };
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const int c = queue[head];
+        neighbours(c, [&](int n) {
+            if (!blocked[n] && out[n] == inf) {
+                out[n] = out[c] + 1;
+                queue.push_back(n);
+            }
+        });
+    }
+    for (int64_t c = 0; c < N; ++c) {
+        if (!blocked[c] || c == goal) continue;
+        float best = inf;
+        neighbours(int(c), [&](int n) {
+            if (!blocked[n] || n == goal) best = std::min(best, out[n]);
+        });
+        out[c] = best + 1;
+    }
 }
 
 // ---------------------------------------------------------------- check

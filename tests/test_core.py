@@ -73,3 +73,43 @@ def test_negotiation_does_not_depend_on_order_here():
     for order in ([a, b], [b, a]):
         r = _core.solve(obs, keep, order)
         assert r["feasible"] and r["log"][-1][2] == 52
+
+
+@pytest.mark.parametrize("seed", range(15))
+def test_distance_field_keeps_search_optimal(seed):
+    rng = np.random.default_rng(100 + seed)
+    shape = tuple(int(v) for v in rng.integers(5, 16, size=3))
+    blocked = rng.random(shape) < rng.uniform(0.1, 0.4)
+    a = tuple(int(rng.integers(0, n)) for n in shape)
+    g = tuple(int(rng.integers(0, n)) for n in shape)
+    blocked[a] = False
+    field = _core.distance_field(blocked, [g])  # the goal itself may be blocked
+    router = _core.Router(shape)
+    for bend in (0.0, 4.0):
+        plain = router.route(blocked, [a], g, bend=bend)
+        fast = router.route(blocked, [a], g, bend=bend, dist_to_goal=field[0])
+        assert (plain is None) == (fast is None)
+        if plain:
+            assert fast["cost"] == pytest.approx(plain["cost"], abs=1e-3)
+            assert fast["expanded"] <= plain["expanded"]
+
+
+def test_torch_wavefront_matches_cpp_bfs():
+    gpu = pytest.importorskip("pipe_routing.gpu")
+    rng = np.random.default_rng(5)
+    blocked = rng.random((20, 14, 6)) < 0.3
+    goals = [(0, 0, 0), (19, 13, 5), (10, 7, 3)]
+    blocked[goals[0]] = True  # a blocked goal is still a goal
+    fields, _ = gpu.distance_fields(blocked, goals)
+    assert np.array_equal(fields, _core.distance_field(blocked, goals))
+
+
+def test_solve_with_fields_matches_without():
+    sc = scene.build(2, radius=1)
+    grids = _core.hard_blocked(sc.obstacles, sc.keep_out, sc.nets)
+    fields = [_core.distance_field(g, n["outlets"]) for g, n in zip(grids, sc.nets)]
+    a = _core.solve(sc.obstacles, sc.keep_out, sc.nets, bend=12.0)
+    b = _core.solve(sc.obstacles, sc.keep_out, sc.nets, bend=12.0, fields=fields)
+    assert b["violations"]["total"] == 0
+    assert b["log"][-1][2] == a["log"][-1][2]
+    assert b["expanded"] <= a["expanded"]

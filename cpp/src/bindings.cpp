@@ -11,6 +11,7 @@ using namespace pr;
 namespace {
 
 using Grid = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>;
+using FGrid = py::array_t<float, py::array::c_style | py::array::forcecast>;
 using Tup = std::tuple<int, int, int>;
 
 Dims dims_of(const Grid& a) {
@@ -32,8 +33,13 @@ public:
     PyRouter(const Tup& shape) : dims_{std::get<0>(shape), std::get<1>(shape), std::get<2>(shape)}, astar_(dims_, 0) {}
 
     py::object route(const Grid& blocked, const std::vector<Tup>& starts, const Tup& goal, float step, float bend,
-                     int max_bends, const std::vector<Tup>& forbid) {
+                     int max_bends, const std::vector<Tup>& forbid, std::optional<FGrid> dist_to_goal) {
         const Dims d = dims_of(blocked);
+        const float* field = nullptr;
+        if (dist_to_goal) {
+            if (dist_to_goal->size() != blocked.size()) throw std::invalid_argument("dist_to_goal shape differs");
+            field = dist_to_goal->data();
+        }
         if (d.nx != dims_.nx || d.ny != dims_.ny || d.nz != dims_.nz)
             throw std::invalid_argument("grid shape differs from the router's");
         for (const auto& s : starts)
@@ -46,7 +52,8 @@ public:
         std::optional<Route> r;
         {
             py::gil_scoped_release release;
-            r = astar_.search(blocked.data(), nullptr, s, d.index(v3(goal)), Costs{step, bend, max_bends}, f);
+            r = astar_.search(blocked.data(), nullptr, s, d.index(v3(goal)), Costs{step, bend, max_bends}, f, {},
+                              field);
         }
         return to_py(d, r, astar_.stats().expanded - before);
     }
@@ -62,7 +69,7 @@ py::object astar_route(const Grid& blocked, const std::vector<Tup>& starts, cons
                        int max_bends, const std::vector<Tup>& forbid) {
     const Dims d = dims_of(blocked);
     PyRouter router({d.nx, d.ny, d.nz});
-    return router.route(blocked, starts, goal, step, bend, max_bends, forbid);
+    return router.route(blocked, starts, goal, step, bend, max_bends, forbid, std::nullopt);
 }
 
 py::object PyRouter::to_py(Dims d, const std::optional<Route>& r, int64_t expanded) {
@@ -78,12 +85,7 @@ py::object PyRouter::to_py(Dims d, const std::optional<Route>& r, int64_t expand
     return out;
 }
 
-py::dict solve_py(const Grid& obstacles, const Grid& keep_out, const py::list& nets, bool negotiated,
-                  bool improve, float step, float bend, int max_bends, int max_iters, float pres_fac_first,
-                  float pres_fac_mult, float hist_fac) {
-    const Dims d = dims_of(obstacles);
-    const Dims dk = dims_of(keep_out);
-    if (d.nx != dk.nx || d.ny != dk.ny || d.nz != dk.nz) throw std::invalid_argument("obstacles and keep_out differ");
+std::vector<NetSpec> specs_of(const py::list& nets) {
     std::vector<NetSpec> specs;
     for (auto item : nets) {
         auto n = item.cast<py::dict>();
@@ -94,7 +96,41 @@ py::dict solve_py(const Grid& obstacles, const Grid& keep_out, const py::list& n
         s.radius = n.contains("radius") ? n["radius"].cast<int>() : 0;
         specs.push_back(std::move(s));
     }
+    return specs;
+}
+
+py::list hard_blocked_py(const Grid& obstacles, const Grid& keep_out, const py::list& nets) {
+    const Dims d = dims_of(obstacles);
+    auto grids = hard_blocked(d, to_vec(obstacles), to_vec(keep_out), specs_of(nets));
+    py::list out;
+    for (auto& g : grids) {
+        py::array_t<bool> a({d.nx, d.ny, d.nz});
+        std::copy(g.begin(), g.end(), reinterpret_cast<uint8_t*>(a.mutable_data()));
+        out.append(a);
+    }
+    return out;
+}
+
+py::dict solve_py(const Grid& obstacles, const Grid& keep_out, const py::list& nets, bool negotiated,
+                  bool improve, float step, float bend, int max_bends, int max_iters, float pres_fac_first,
+                  float pres_fac_mult, float hist_fac, std::optional<std::vector<FGrid>> fields) {
+    const Dims d = dims_of(obstacles);
+    const Dims dk = dims_of(keep_out);
+    if (d.nx != dk.nx || d.ny != dk.ny || d.nz != dk.nz) throw std::invalid_argument("obstacles and keep_out differ");
+    std::vector<NetSpec> specs = specs_of(nets);
     SolveParams p;
+    if (fields) {  // one float32 array [n_outlets, nx, ny, nz] per network; kept alive by `fields` during solve
+        if (fields->size() != specs.size()) throw std::invalid_argument("need one field array per network");
+        for (size_t k = 0; k < specs.size(); ++k) {
+            const auto& f = (*fields)[k];
+            if (f.ndim() != 4 || size_t(f.shape(0)) != specs[k].outlets.size() || f.shape(1) != d.nx ||
+                f.shape(2) != d.ny || f.shape(3) != d.nz)
+                throw std::invalid_argument("field array must be [n_outlets, nx, ny, nz]");
+            std::vector<const float*> ptrs;
+            for (size_t j = 0; j < specs[k].outlets.size(); ++j) ptrs.push_back(f.data() + j * d.cells());
+            p.fields.push_back(std::move(ptrs));
+        }
+    }
     p.costs = {step, bend, max_bends};
     p.negotiated = negotiated;
     p.improve_trees = improve;
@@ -151,12 +187,30 @@ py::dict solve_py(const Grid& obstacles, const Grid& keep_out, const py::list& n
 
 }  // namespace
 
+py::array_t<float> distance_field_py(const Grid& blocked, const std::vector<Tup>& goals) {
+    const Dims d = dims_of(blocked);
+    py::array_t<float> out({py::ssize_t(goals.size()), py::ssize_t(d.nx), py::ssize_t(d.ny), py::ssize_t(d.nz)});
+    float* o = out.mutable_data();
+    std::vector<int> gi;
+    for (auto& g : goals) gi.push_back(d.index(v3(g)));
+    {
+        py::gil_scoped_release release;
+        for (size_t i = 0; i < gi.size(); ++i) distance_field(d, blocked.data(), gi[i], o + i * d.cells());
+    }
+    return out;
+}
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "C++ core of pipe_routing: bend-aware A*, Steiner trees, negotiated congestion";
     py::class_<PyRouter>(m, "Router", "Reusable A* workspace for one grid shape (allocate once, search many times).")
         .def(py::init<const Tup&>(), py::arg("shape"))
         .def("route", &PyRouter::route, py::arg("blocked"), py::arg("starts"), py::arg("goal"), py::arg("step") = 1.0f,
-             py::arg("bend") = 4.0f, py::arg("max_bends") = -1, py::arg("forbid") = std::vector<Tup>{});
+             py::arg("bend") = 4.0f, py::arg("max_bends") = -1, py::arg("forbid") = std::vector<Tup>{},
+             py::arg("dist_to_goal") = std::nullopt);
+    m.def("distance_field", &distance_field_py, py::arg("blocked"), py::arg("goals"),
+          "CPU BFS distance fields [n_goals, nx, ny, nz]; the baseline for pipe_routing.gpu.distance_fields.");
+    m.def("hard_blocked", &hard_blocked_py, py::arg("obstacles"), py::arg("keep_out"), py::arg("nets"),
+          "The grid each network routes on (bool arrays), e.g. to compute distance fields on the GPU.");
     m.def("astar_route", &astar_route, py::arg("blocked"), py::arg("starts"), py::arg("goal"),
           py::arg("step") = 1.0f, py::arg("bend") = 4.0f, py::arg("max_bends") = -1,
           py::arg("forbid") = std::vector<Tup>{},
@@ -164,6 +218,6 @@ PYBIND11_MODULE(_core, m) {
     m.def("solve", &solve_py, py::arg("obstacles"), py::arg("keep_out"), py::arg("nets"),
           py::arg("negotiated") = true, py::arg("improve") = true, py::arg("step") = 1.0f, py::arg("bend") = 4.0f,
           py::arg("max_bends") = -1, py::arg("max_iters") = 40, py::arg("pres_fac_first") = 0.5f,
-          py::arg("pres_fac_mult") = 1.6f, py::arg("hist_fac") = 1.0f,
+          py::arg("pres_fac_mult") = 1.6f, py::arg("hist_fac") = 1.0f, py::arg("fields") = std::nullopt,
           "Route several networks. nets: list of dicts {name, source, outlets, radius}.");
 }

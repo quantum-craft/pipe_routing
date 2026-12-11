@@ -67,6 +67,42 @@ def full_solves():
               f"{r['seconds']:7.2f} {r['violations']['total']:10d}")
 
 
+def bays(nx, ny, nz, gap=4):
+    """Walls between bays with one opening each, alternating sides: routes must snake through."""
+    b = np.zeros((nx, ny, nz), dtype=bool)
+    for i, x in enumerate(range(nx // 6, nx, nx // 6)):
+        b[x, :, :] = True
+        ys = slice(0, gap) if i % 2 == 0 else slice(ny - gap, ny)
+        b[x, ys, : nz // 2] = False
+    return b
+
+
+def heuristic_fields():
+    """Obstacle-aware distance fields as the A* heuristic, computed by C++ BFS (CPU) and PyTorch (GPU if any)."""
+    try:
+        from pipe_routing.gpu import distance_fields, pick_device
+    except ImportError:
+        print("\n(PyTorch not installed: skipping the distance-field heuristic)")
+        return
+    dev = pick_device()
+    print(f"\nDistance-field heuristic on serpentine bays (same optimal cost asserted); torch device = {dev}")
+    print(f"{'grid':>12s} {'cells':>10s} {'manhattan: states':>18s} {'time':>7s} {'field: states':>14s} {'time':>7s} "
+          f"{'BFS c++':>8s} {'wave torch':>10s} {'steps':>6s}")
+    for nx, ny, nz in [(60, 40, 10), (120, 80, 20), (240, 160, 40)]:
+        b = bays(nx, ny, nz)
+        a, g = (0, ny // 2, 1), (nx - 1, ny // 2, 1)
+        router = _core.Router(b.shape)
+        plain, t_plain = timed(lambda: router.route(b, [a], g, bend=6.0), repeat=2)
+        field_cpu, t_bfs = timed(lambda: _core.distance_field(b, [g]), repeat=2)
+        (field_t, steps), t_wave = timed(lambda: distance_fields(b, [g]), repeat=2)
+        assert np.array_equal(field_cpu, field_t)
+        fast, t_fast = timed(lambda: router.route(b, [a], g, bend=6.0, dist_to_goal=field_cpu[0]), repeat=2)
+        assert abs(plain["cost"] - fast["cost"]) < 1e-3
+        print(f"{nx}x{ny}x{nz:<4d} {b.size:10d} {plain['expanded']:18d} {t_plain:7.3f} {fast['expanded']:14d} "
+              f"{t_fast:7.3f} {t_bfs:8.3f} {t_wave:10.3f} {steps:6d}")
+
+
 if __name__ == "__main__":
     single_connections()
     full_solves()
+    heuristic_fields()

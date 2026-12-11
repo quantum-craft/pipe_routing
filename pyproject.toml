@@ -11,6 +11,7 @@ dependencies = ["numpy", "matplotlib"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+gpu = ["torch"]
 
 [tool.scikit-build]
 wheel.packages = ["pipe_routing"]
