@@ -104,6 +104,19 @@ def test_torch_wavefront_matches_cpp_bfs():
     assert np.array_equal(fields, _core.distance_field(blocked, goals))
 
 
+@pytest.mark.skipif(not getattr(_core, "has_cuda", False), reason="_core built without CUDA or no GPU")
+@pytest.mark.parametrize("method", ["bfs", "wavefront"])
+def test_cuda_kernels_match_cpp_bfs(method):
+    rng = np.random.default_rng(11)
+    for shape in [(20, 14, 6), (33, 1, 7), (64, 48, 16)]:
+        blocked = rng.random(shape) < 0.3
+        goals = [(0, 0, 0), tuple(s - 1 for s in shape), tuple(s // 2 for s in shape)]
+        blocked[goals[0]] = True  # a blocked goal is still a goal
+        field, info = _core.distance_field_cuda(blocked, goals, method=method)
+        assert np.array_equal(field, _core.distance_field(blocked, goals))
+        assert info["steps"] > 0 and info["compute_ms"] >= 0
+
+
 def test_solve_with_fields_matches_without():
     sc = scene.build(2, radius=1)
     grids = _core.hard_blocked(sc.obstacles, sc.keep_out, sc.nets)

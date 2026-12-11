@@ -77,15 +77,32 @@ def bays(nx, ny, nz, gap=4):
     return b
 
 
+def cuda_fields(b, goals):
+    """Both CUDA kernels on the same grid; returns {method: (field, info)} or {} without a CUDA build."""
+    if not getattr(_core, "has_cuda", False):
+        return {}
+    out = {}
+    for m in ("wavefront", "bfs"):
+        best = None
+        for _ in range(3):  # the first call also pays for CUDA context start-up
+            f, info = _core.distance_field_cuda(b, goals, method=m)
+            if best is None or info["compute_ms"] < best[1]["compute_ms"]:
+                best = (f, info)
+        out[m] = best
+    return out
+
+
 def heuristic_fields():
-    """Obstacle-aware distance fields as the A* heuristic, computed by C++ BFS (CPU) and PyTorch (GPU if any)."""
+    """Obstacle-aware distance fields as the A* heuristic: C++ BFS (CPU), PyTorch wavefront, CUDA kernels."""
     try:
         from pipe_routing.gpu import distance_fields, pick_device
     except ImportError:
         print("\n(PyTorch not installed: skipping the distance-field heuristic)")
         return
     dev = pick_device()
-    print(f"\nDistance-field heuristic on serpentine bays (same optimal cost asserted); torch device = {dev}")
+    cuda_name = _core.cuda_device() if getattr(_core, "has_cuda", False) else "none"
+    print(f"\nDistance-field heuristic on serpentine bays (same optimal cost asserted); torch device = {dev}, "
+          f"CUDA build device = {cuda_name}")
     print(f"{'grid':>12s} {'cells':>10s} {'manhattan: states':>18s} {'time':>7s} {'field: states':>14s} {'time':>7s} "
           f"{'BFS c++':>8s} {'wave torch':>10s} {'steps':>6s}")
     for nx, ny, nz in [(60, 40, 10), (120, 80, 20), (240, 160, 40)]:
@@ -102,7 +119,49 @@ def heuristic_fields():
               f"{t_fast:7.3f} {t_bfs:8.3f} {t_wave:10.3f} {steps:6d}")
 
 
+def field_kernels():
+    """The field alone, larger grids and many goals: C++ BFS vs the PyTorch wavefront vs the two CUDA kernels.
+
+    CUDA columns are GPU time with the grid already on the device (CUDA events) and, in brackets, wall time
+    including allocation and copies. All four results are asserted identical.
+    """
+    if not getattr(_core, "has_cuda", False):
+        print("\n(_core built without CUDA: skipping the CUDA kernel comparison)")
+        return
+    try:
+        from pipe_routing.gpu import distance_fields, pick_device
+        torch_ok = pick_device().type == "cuda"
+    except ImportError:
+        torch_ok = False
+    print(f"\nDistance fields alone on {_core.cuda_device()} (seconds; CUDA: compute [with copies])")
+    print(f"{'case':38s} {'cells x goals':>15s} {'BFS c++':>8s} {'wave torch':>10s} "
+          f"{'wave CUDA':>17s} {'BFS CUDA':>17s} {'passes':>6s} {'levels':>6s}")
+    cases = []
+    for nx, ny, nz in [(240, 160, 40), (480, 320, 80)]:
+        cases.append((f"serpentine bays {nx}x{ny}x{nz}, 1 goal", bays(nx, ny, nz), [(nx - 1, ny // 2, 1)]))
+    for s in (4, 8):
+        sc = scene.build(s, radius=1)
+        grid = _core.hard_blocked(sc.obstacles, sc.keep_out, sc.nets)[0]
+        cases.append((f"fab scene x{s}, PCW grid, 6 outlets", grid, list(sc.nets[0]["outlets"])))
+    for name, b, goals in cases:
+        ref, t_bfs = timed(lambda: _core.distance_field(b, goals), repeat=2)
+        if torch_ok:
+            (ft, _), t_torch = timed(lambda: distance_fields(b, goals), repeat=2)
+            assert np.array_equal(ref, ft)
+            torch_s = f"{t_torch:10.3f}"
+        else:
+            torch_s = "         -"
+        res = cuda_fields(b, goals)
+        for m, (f, _) in res.items():
+            assert np.array_equal(ref, f), m
+        w, q = res["wavefront"][1], res["bfs"][1]
+        print(f"{name:38s} {b.size:>10d} x {len(goals):<2d} {t_bfs:8.3f} {torch_s} "
+              f"{w['compute_ms'] / 1e3:7.4f} [{w['total_ms'] / 1e3:7.4f}] "
+              f"{q['compute_ms'] / 1e3:7.4f} [{q['total_ms'] / 1e3:7.4f}] {w['steps']:6d} {q['steps']:6d}")
+
+
 if __name__ == "__main__":
     single_connections()
     full_solves()
     heuristic_fields()
+    field_kernels()

@@ -4,8 +4,8 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pipe-routing"
-version = "0.2.0"
-description = "Bend-aware 3D pipe routing: C++ core (A* with direction state, Steiner trees, negotiated congestion) with a Python reference"
+version = "0.3.0"
+description = "Bend-aware 3D pipe routing: C++ core (A* with direction state, Steiner trees, negotiated congestion), CUDA and PyTorch distance-field heuristics, and a Python reference"
 requires-python = ">=3.10"
 dependencies = ["numpy", "matplotlib"]
 

@@ -4,6 +4,9 @@
 #include <pybind11/stl.h>
 
 #include "pipe_routing/router.hpp"
+#ifdef PR_WITH_CUDA
+#include "pipe_routing/field_cuda.hpp"
+#endif
 
 namespace py = pybind11;
 using namespace pr;
@@ -200,6 +203,35 @@ py::array_t<float> distance_field_py(const Grid& blocked, const std::vector<Tup>
     return out;
 }
 
+#ifdef PR_WITH_CUDA
+py::tuple distance_field_cuda_py(const Grid& blocked, const std::vector<Tup>& goals, const std::string& method) {
+    const Dims d = dims_of(blocked);
+    cuda::FieldMethod m;
+    if (method == "bfs")
+        m = cuda::FieldMethod::Bfs;
+    else if (method == "wavefront")
+        m = cuda::FieldMethod::Wavefront;
+    else
+        throw std::invalid_argument("method must be 'bfs' or 'wavefront'");
+    py::array_t<float> out({py::ssize_t(goals.size()), py::ssize_t(d.nx), py::ssize_t(d.ny), py::ssize_t(d.nz)});
+    std::vector<int> gi;
+    for (auto& g : goals) {
+        if (!d.inside(v3(g))) throw std::invalid_argument("goal outside the grid");
+        gi.push_back(d.index(v3(g)));
+    }
+    cuda::FieldStats st;
+    {
+        py::gil_scoped_release release;
+        st = cuda::distance_fields(d, blocked.data(), gi, m, out.mutable_data());
+    }
+    py::dict info;
+    info["steps"] = st.steps;
+    info["compute_ms"] = st.compute_ms;
+    info["total_ms"] = st.total_ms;
+    return py::make_tuple(out, info);
+}
+#endif
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "C++ core of pipe_routing: bend-aware A*, Steiner trees, negotiated congestion";
     py::class_<PyRouter>(m, "Router", "Reusable A* workspace for one grid shape (allocate once, search many times).")
@@ -209,6 +241,16 @@ PYBIND11_MODULE(_core, m) {
              py::arg("dist_to_goal") = std::nullopt);
     m.def("distance_field", &distance_field_py, py::arg("blocked"), py::arg("goals"),
           "CPU BFS distance fields [n_goals, nx, ny, nz]; the baseline for pipe_routing.gpu.distance_fields.");
+#ifdef PR_WITH_CUDA
+    m.attr("has_cuda") = cuda::available();
+    m.def("cuda_device", &cuda::device_name, "Name of the CUDA device the fields run on.");
+    m.def("distance_field_cuda", &distance_field_cuda_py, py::arg("blocked"), py::arg("goals"),
+          py::arg("method") = "bfs",
+          "Distance fields written in CUDA: method 'bfs' (frontier, atomics, O(cells) work) or 'wavefront'. "
+          "Returns (float32 [n_goals, nx, ny, nz], {steps, compute_ms, total_ms}); same values as distance_field.");
+#else
+    m.attr("has_cuda") = false;
+#endif
     m.def("hard_blocked", &hard_blocked_py, py::arg("obstacles"), py::arg("keep_out"), py::arg("nets"),
           "The grid each network routes on (bool arrays), e.g. to compute distance fields on the GPU.");
     m.def("astar_route", &astar_route, py::arg("blocked"), py::arg("starts"), py::arg("goal"),

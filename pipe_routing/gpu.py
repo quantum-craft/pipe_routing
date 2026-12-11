@@ -11,6 +11,10 @@ as many steps as the longest distance. The fields go to the C++ A* (`dist_to_goa
 its elbow lower bound on top, so the search stays optimal and only explores fewer states.
 
 Cells that cannot reach an outlet come out as +inf, and the C++ search prunes them outright.
+
+This is the PyTorch version. `_core.distance_field_cuda` (cpp/src/field_cuda.cu) computes the same fields with
+hand-written CUDA kernels, including a frontier BFS that does O(cells) work instead of O(cells x distance);
+bench.py compares all of them.
 """
 
 from __future__ import annotations
