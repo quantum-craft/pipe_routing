@@ -12,7 +12,7 @@ as its heuristic. A pure-Python
 implementation of the same single-connection search is kept as a reference, and the tests check the C++ core
 against it.
 
-![demo](demo.png)
+![10 networks x 20 outlets in a 70 m x 45 m hall](demo_large.png)
 
 ## Method
 
@@ -84,9 +84,36 @@ against it.
 
 ## Results
 
+### Large hall
+
+`python demo_large.py 4` (`2` for 0.25 m cells).
+- 70 m × 45 m × 7 m: 126 columns, 30 tools (4.5 m square), 5 duct bands, 20 cable trays. That is 181
+  obstacles, about 5× the demo scene below.
+- Ten networks (the utility names are only labels), each feeding 20 of the 30 tools: 200 outlets in all, every
+  network with its own spot on a tool's top.
+- 0.25 m clearance, pipes only in the zone above 4 m, negotiated congestion with tree improvement, a fitting
+  priced at 3 m of pipe.
+- Timed on the i9-14900K described under Speed, single thread:
+
+| cell size | grid cells | negotiation rounds | states expanded | time | result |
+| --- | --- | --- | --- | --- | --- |
+| 0.25 m | 1,411,200 | 7 | 14,585,697 | 5.2 s | 2,708 m of pipe, 293 elbows, 190 tees, 0 violations |
+| 0.125 m | 11,289,600 | 7 | 49,011,026 | 46.8 s | 2,634 m of pipe, 269 elbows, 190 tees, 0 violations |
+
+- The demo scene's 12 outlets take 0.28 s at 12.3M cells; here 200 outlets compete for the same ceiling
+  space, so negotiation reroutes them over 7 rounds (11,121 overused cells in the first round, 0 in the last,
+  at 0.25 m).
+- Tree improvement is about half of the time: on the cloud VM at 0.25 m, 7.8 s with it and 3.7 s without, for a
+  1.2 % cheaper layout.
+- The distance-field heuristic does not help in this open hall (14,585,697 → 14,552,019 states at 0.25 m):
+  Manhattan distance is already close when walls rarely force detours.
+
 ### Demo scene
 
 `python demo.py`.
+
+![demo](demo.png)
+
 - 30 m × 20 m × 5 m.
 - Columns every 5 m, six process tools, a duct band, four cable trays.
 - Pipes run in the ceiling zone and only drop vertically above an outlet.
@@ -204,6 +231,7 @@ pip install torch        # optional: the PyTorch fields (CUDA or Apple MPS if av
 python -m pytest -q      # 73 tests: C++ vs Python on 360 random searches, fields keep optimality, all field
                          # implementations agree, layouts, rules (CUDA / torch tests skip when absent)
 python demo.py           # table + demo.png
+python demo_large.py 4   # 10 networks x 200 outlets, 11.3M cells, demo_large.png
 python bench.py          # Python vs C++, scaling, and the distance-field heuristic
 
 # C++ only
